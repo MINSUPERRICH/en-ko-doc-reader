@@ -228,7 +228,6 @@ async def synthesize_ko_mp3(text: str, voice: str = "ko-KR-SunHiNeural", rate: s
 
 # -------------------------
 # Pinecone 클라우드 보관함
-# (인덱스 스키마: chunk_text, title + 추가 필드)
 # -------------------------
 def get_pinecone_index():
     api_key = get_secret_str("PINECONE_API_KEY")
@@ -416,7 +415,7 @@ with tab_listen:
                 "구간 선택",
                 options=list(range(total)),
                 index=cur,
-                format_func=lambda i: f"구간 {i + 1} / {total}" + (" ✅" if st.session_state.translations.get(i) else ""),
+                format_func=lambda i: f"구간 {i + 1} / {total}" + (" ✅" if st.session_state.translations.get(i, "").strip() else ""),
                 label_visibility="collapsed",
                 key="jump_select",
             )
@@ -429,7 +428,10 @@ with tab_listen:
                 st.rerun()
 
         src_text = chunks[cur]
-        ko_text = st.session_state.translations.get(cur, "")
+        ko_key = f"ko_edit_{st.session_state.doc_id}_{cur}"
+        if ko_key not in st.session_state:
+            st.session_state[ko_key] = st.session_state.translations.get(cur, "")
+        ko_text = st.session_state.get(ko_key, "")
 
         # 번역·음성 버튼
         act1, act2 = st.columns(2)
@@ -437,23 +439,34 @@ with tab_listen:
             if st.button("🌐 이 구간 번역", key=f"tr_cur_{cur}"):
                 try:
                     with st.spinner("번역 중..."):
-                        st.session_state.translations[cur] = translate_en_to_ko(
+                        translated = translate_en_to_ko(
                             src_text, model_name=gemini_model, api_key=api_key
                         )
+                    st.session_state.translations[cur] = translated
+                    st.session_state[ko_key] = translated
                     st.rerun()
                 except Exception as exc:
                     st.error(f"번역 실패: {exc}")
         with act2:
             if st.button("🔊 음성(MP3) 생성", type="primary", key=f"tts_cur_{cur}"):
-                target = ko_text.strip() or src_text
                 try:
+                    current_ko = (st.session_state.get(ko_key) or st.session_state.translations.get(cur) or "").strip()
+                    if not current_ko:
+                        with st.spinner("번역문이 비어 있어 자동 번역 중..."):
+                            current_ko = translate_en_to_ko(
+                                src_text, model_name=gemini_model, api_key=api_key
+                            )
+                        st.session_state.translations[cur] = current_ko
+                        st.session_state[ko_key] = current_ko
+
                     with st.spinner("음성 생성 중..."):
                         rate_str = f"{rate_pct:+d}%"
                         st.session_state.audios[cur] = asyncio.run(
-                            synthesize_ko_mp3(target, voice=voice, rate=rate_str)
+                            synthesize_ko_mp3(current_ko, voice=voice, rate=rate_str)
                         )
+                    st.rerun()
                 except Exception as exc:
-                    st.error(f"음성 생성 실패: {exc}")
+                    st.error(f"번역/음성 생성 실패: {exc}")
 
         if cur in st.session_state.audios:
             st.audio(st.session_state.audios[cur], format="audio/mp3")
@@ -468,9 +481,8 @@ with tab_listen:
         st.subheader(f"구간 {cur + 1} 한국어 번역")
         edited_ko = st.text_area(
             "한국어 번역문 (수정 가능)",
-            value=ko_text,
             height=220,
-            key=f"ko_edit_{st.session_state.doc_id}_{cur}",
+            key=ko_key,
             label_visibility="collapsed",
         )
         st.session_state.translations[cur] = edited_ko
@@ -519,9 +531,11 @@ with tab_upload:
                 try:
                     for i, src in enumerate(st.session_state.chunks):
                         if not st.session_state.translations.get(i, "").strip():
-                            st.session_state.translations[i] = translate_en_to_ko(
+                            translated = translate_en_to_ko(
                                 src, model_name=gemini_model, api_key=api_key
                             )
+                            st.session_state.translations[i] = translated
+                            st.session_state[f"ko_edit_{st.session_state.doc_id}_{i}"] = translated
                         progress.progress((i + 1) / total)
                     st.success("전체 구간 번역 완료!")
                 except Exception as exc:
@@ -574,6 +588,8 @@ with tab_cloud:
                                 st.session_state.translations = trans_loaded
                                 st.session_state.audios = {}
                                 st.session_state.current_idx = 0
+                                for idx_k, txt_v in trans_loaded.items():
+                                    st.session_state[f"ko_edit_{d['doc_id']}_{idx_k}"] = txt_v
                                 st.success(f"**{title}** 불러오기 완료! **▶️ 듣기** 탭으로 이동하세요.")
                             except Exception as exc:
                                 st.error(f"불러오기 실패: {exc}")
