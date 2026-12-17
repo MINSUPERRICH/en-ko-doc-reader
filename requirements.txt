@@ -2,3 +2,5 @@ streamlit
 pypdf
 python-docx
 edge-tts
+google-genai
+pinecone
