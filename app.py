@@ -2,14 +2,16 @@ import asyncio
 import hashlib
 import hmac
 import io
+import json
 import re
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 import edge_tts
 from docx import Document
 from google import genai
-from pinecone import Pinecone
 from pypdf import PdfReader
 import streamlit as st
 
@@ -20,6 +22,7 @@ FALLBACK_MODELS = [
     "gemini-3.8-flash",
 ]
 PINECONE_NAMESPACE = "docs"
+PINECONE_API_VERSION = "2026-07"
 
 st.set_page_config(
     page_title="EN → KO Reader",
@@ -28,7 +31,6 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-# 모바일 터치 친화 스타일
 st.markdown(
     """
     <style>
@@ -227,17 +229,44 @@ async def synthesize_ko_mp3(text: str, voice: str = "ko-KR-SunHiNeural", rate: s
 
 
 # -------------------------
-# Pinecone 클라우드 보관함
+# Pinecone Documents API 클라이언트
+# (스키마 필드: chunk_text, title + ko_text, doc_id, chunk_index, total_chunks, updated_at)
 # -------------------------
-def get_pinecone_index():
-    api_key = get_secret_str("PINECONE_API_KEY")
+def _pc_base_url() -> str:
     host = get_secret_str("PINECONE_INDEX_HOST")
-    if not api_key or not host:
-        return None
-    if not host.startswith("http"):
-        host = f"https://{host}"
-    pc = Pinecone(api_key=api_key)
-    return pc.Index(host=host)
+    if not host:
+        raise RuntimeError("PINECONE_INDEX_HOST가 Secrets에 없습니다.")
+    return host if host.startswith("http") else f"https://{host}"
+
+
+def _pc_request(method: str, path: str, payload: dict | None = None) -> dict:
+    api_key = get_secret_str("PINECONE_API_KEY")
+    if not api_key:
+        raise RuntimeError("PINECONE_API_KEY가 Secrets에 없습니다.")
+
+    url = f"{_pc_base_url().rstrip('/')}{path}"
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url=url,
+        data=data,
+        method=method,
+        headers={
+            "Api-Key": api_key,
+            "Content-Type": "application/json",
+            "X-Pinecone-API-Version": PINECONE_API_VERSION,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8").strip()
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as err:
+        body = err.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Pinecone HTTP {err.code}: {body}") from err
+
+
+def pinecone_is_configured() -> bool:
+    return bool(get_secret_str("PINECONE_API_KEY") and get_secret_str("PINECONE_INDEX_HOST"))
 
 
 def save_doc_to_pinecone(
@@ -246,103 +275,123 @@ def save_doc_to_pinecone(
     chunks: list[str],
     translations: dict[int, str],
 ) -> int:
-    index = get_pinecone_index()
-    if index is None:
-        raise RuntimeError("PINECONE_API_KEY 또는 PINECONE_INDEX_HOST가 Secrets에 없습니다.")
-
     now_iso = datetime.now(timezone.utc).isoformat()
-    records = []
+    docs_payload = []
     for i, src in enumerate(chunks):
         ko_text = (translations.get(i) or "").strip()
-        records.append(
+        docs_payload.append(
             {
-                "_id": f"{doc_id}::chunk_{i:04d}",
+                "id": f"{doc_id}__chunk_{i:04d}",
                 "chunk_text": src,
                 "title": file_name,
+                "ko_text": ko_text,
                 "doc_id": doc_id,
                 "chunk_index": i,
                 "total_chunks": len(chunks),
-                "ko_text": ko_text,
                 "updated_at": now_iso,
             }
         )
 
     batch_size = 50
-    for start in range(0, len(records), batch_size):
-        index.upsert_records(namespace=PINECONE_NAMESPACE, records=records[start : start + batch_size])
+    for start in range(0, len(docs_payload), batch_size):
+        batch = docs_payload[start : start + batch_size]
+        _pc_request(
+            "POST",
+            f"/namespaces/{PINECONE_NAMESPACE}/documents/upsert",
+            {"documents": batch},
+        )
+    return len(docs_payload)
 
-    return len(records)
+
+def _extract_docs_from_response(resp: dict) -> list[dict]:
+    if isinstance(resp.get("documents"), list):
+        return resp["documents"]
+    if isinstance(resp.get("matches"), list):
+        out = []
+        for m in resp["matches"]:
+            if isinstance(m, dict):
+                out.append(m.get("document") or m)
+        return out
+    return []
 
 
 def list_pinecone_docs() -> list[dict]:
-    index = get_pinecone_index()
-    if index is None:
-        return []
+    # chunk_index == 0 인 문서들을 우선 검색해 목록 구성
+    resp = _pc_request(
+        "POST",
+        f"/namespaces/{PINECONE_NAMESPACE}/documents/search",
+        {
+            "query": {"top_k": 100},
+            "filter": {"chunk_index": {"$eq": 0}},
+        },
+    )
+    items = _extract_docs_from_response(resp)
+    if not items:
+        resp = _pc_request(
+            "POST",
+            f"/namespaces/{PINECONE_NAMESPACE}/documents/search",
+            {"query": {"top_k": 100}},
+        )
+        items = _extract_docs_from_response(resp)
 
     doc_map: dict[str, dict] = {}
-    for id_page in index.list(namespace=PINECONE_NAMESPACE):
-        ids = [x for x in id_page if "::chunk_0000" in x]
-        if not ids:
+    for d in items:
+        doc_id = str(d.get("doc_id") or str(d.get("id", "")).split("__chunk_")[0]).strip()
+        if not doc_id:
             continue
-        fetched = index.fetch(ids=ids, namespace=PINECONE_NAMESPACE)
-        vectors = getattr(fetched, "vectors", None) or {}
-        for vid, vobj in vectors.items():
-            meta = getattr(vobj, "metadata", None) or {}
-            doc_id = meta.get("doc_id") or vid.split("::")[0]
+        if doc_id not in doc_map:
             doc_map[doc_id] = {
                 "doc_id": doc_id,
-                "title": meta.get("title", doc_id),
-                "total_chunks": int(meta.get("total_chunks", 0) or 0),
-                "updated_at": meta.get("updated_at", ""),
+                "title": str(d.get("title") or doc_id),
+                "total_chunks": int(d.get("total_chunks") or 0),
+                "updated_at": str(d.get("updated_at") or ""),
             }
 
-    return sorted(doc_map.values(), key=lambda d: d.get("updated_at", ""), reverse=True)
+    return sorted(doc_map.values(), key=lambda x: x.get("updated_at", ""), reverse=True)
 
 
 def load_doc_from_pinecone(doc_id: str) -> tuple[str, list[str], dict[int, str]]:
-    index = get_pinecone_index()
-    if index is None:
-        raise RuntimeError("Pinecone 연결 정보가 Secrets에 없습니다.")
-
-    chunk_ids: list[str] = []
-    for id_page in index.list(prefix=f"{doc_id}::chunk_", namespace=PINECONE_NAMESPACE):
-        chunk_ids.extend(list(id_page))
-
-    if not chunk_ids:
+    resp = _pc_request(
+        "POST",
+        f"/namespaces/{PINECONE_NAMESPACE}/documents/search",
+        {
+            "query": {"top_k": 500},
+            "filter": {"doc_id": {"$eq": doc_id}},
+        },
+    )
+    rows = _extract_docs_from_response(resp)
+    if not rows:
         raise RuntimeError("저장된 구간 데이터를 찾지 못했습니다.")
 
-    rows: list[dict] = []
-    batch_size = 100
-    for start in range(0, len(chunk_ids), batch_size):
-        fetched = index.fetch(ids=chunk_ids[start : start + batch_size], namespace=PINECONE_NAMESPACE)
-        vectors = getattr(fetched, "vectors", None) or {}
-        for _, vobj in vectors.items():
-            meta = getattr(vobj, "metadata", None) or {}
-            rows.append(meta)
-
     rows.sort(key=lambda r: int(r.get("chunk_index", 0)))
-    title = rows[0].get("title", doc_id) if rows else doc_id
-    chunks = [str(r.get("chunk_text", "")) for r in rows]
+    title = str(rows[0].get("title") or doc_id)
+    chunks = [str(r.get("chunk_text") or "") for r in rows]
     translations = {
-        int(r.get("chunk_index", i)): str(r.get("ko_text", ""))
+        int(r.get("chunk_index", i)): str(r.get("ko_text") or "")
         for i, r in enumerate(rows)
-        if str(r.get("ko_text", "")).strip()
+        if str(r.get("ko_text") or "").strip()
     }
     return title, chunks, translations
 
 
 def delete_doc_from_pinecone(doc_id: str) -> int:
-    index = get_pinecone_index()
-    if index is None:
-        raise RuntimeError("Pinecone 연결 정보가 Secrets에 없습니다.")
-
-    chunk_ids: list[str] = []
-    for id_page in index.list(prefix=f"{doc_id}::chunk_", namespace=PINECONE_NAMESPACE):
-        chunk_ids.extend(list(id_page))
-
-    if chunk_ids:
-        index.delete(ids=chunk_ids, namespace=PINECONE_NAMESPACE)
-    return len(chunk_ids)
+    resp = _pc_request(
+        "POST",
+        f"/namespaces/{PINECONE_NAMESPACE}/documents/search",
+        {
+            "query": {"top_k": 500},
+            "filter": {"doc_id": {"$eq": doc_id}},
+        },
+    )
+    rows = _extract_docs_from_response(resp)
+    ids = [str(r.get("id")) for r in rows if r.get("id")]
+    if ids:
+        _pc_request(
+            "POST",
+            f"/namespaces/{PINECONE_NAMESPACE}/documents/delete",
+            {"ids": ids},
+        )
+    return len(ids)
 
 
 # -------------------------
@@ -355,12 +404,13 @@ for k, v in {
     "doc_id": "",
     "doc_title": "",
     "current_idx": 0,
+    "editor_rev": 0,
 }.items():
     if k not in st.session_state:
         st.session_state[k] = v
 
 api_key = get_secret_str("GEMINI_API_KEY")
-pinecone_ready = bool(get_secret_str("PINECONE_API_KEY") and get_secret_str("PINECONE_INDEX_HOST"))
+pinecone_ready = pinecone_is_configured()
 model_options = get_model_options(api_key)
 
 # -------------------------
@@ -404,7 +454,6 @@ with tab_listen:
 
         st.caption(f"📄 {st.session_state.doc_title or '현재 문서'}  |  총 {total}개 구간")
 
-        # 구간 점프 & 이전/다음 버튼
         nav1, nav2, nav3 = st.columns([1, 2, 1])
         with nav1:
             if st.button("◀ 이전", disabled=(cur == 0), key="prev_btn"):
@@ -428,12 +477,8 @@ with tab_listen:
                 st.rerun()
 
         src_text = chunks[cur]
-        ko_key = f"ko_edit_{st.session_state.doc_id}_{cur}"
-        if ko_key not in st.session_state:
-            st.session_state[ko_key] = st.session_state.translations.get(cur, "")
-        ko_text = st.session_state.get(ko_key, "")
+        ko_text = st.session_state.translations.get(cur, "")
 
-        # 번역·음성 버튼
         act1, act2 = st.columns(2)
         with act1:
             if st.button("🌐 이 구간 번역", key=f"tr_cur_{cur}"):
@@ -443,21 +488,21 @@ with tab_listen:
                             src_text, model_name=gemini_model, api_key=api_key
                         )
                     st.session_state.translations[cur] = translated
-                    st.session_state[ko_key] = translated
+                    st.session_state.editor_rev += 1
                     st.rerun()
                 except Exception as exc:
                     st.error(f"번역 실패: {exc}")
         with act2:
             if st.button("🔊 음성(MP3) 생성", type="primary", key=f"tts_cur_{cur}"):
                 try:
-                    current_ko = (st.session_state.get(ko_key) or st.session_state.translations.get(cur) or "").strip()
+                    current_ko = (st.session_state.translations.get(cur) or "").strip()
                     if not current_ko:
                         with st.spinner("번역문이 비어 있어 자동 번역 중..."):
                             current_ko = translate_en_to_ko(
                                 src_text, model_name=gemini_model, api_key=api_key
                             )
                         st.session_state.translations[cur] = current_ko
-                        st.session_state[ko_key] = current_ko
+                        st.session_state.editor_rev += 1
 
                     with st.spinner("음성 생성 중..."):
                         rate_str = f"{rate_pct:+d}%"
@@ -479,10 +524,12 @@ with tab_listen:
             )
 
         st.subheader(f"구간 {cur + 1} 한국어 번역")
+        widget_key = f"ko_area_{st.session_state.doc_id}_{cur}_r{st.session_state.editor_rev}"
         edited_ko = st.text_area(
             "한국어 번역문 (수정 가능)",
+            value=ko_text,
             height=220,
-            key=ko_key,
+            key=widget_key,
             label_visibility="collapsed",
         )
         st.session_state.translations[cur] = edited_ko
@@ -516,13 +563,15 @@ with tab_upload:
                     st.session_state.translations = {}
                     st.session_state.audios = {}
                     st.session_state.current_idx = 0
+                    st.session_state.editor_rev += 1
                     st.success(f"**{uploaded_file.name}** — 총 {len(new_chunks)}개 구간으로 분리되었습니다. **▶️ 듣기** 탭으로 이동하세요.")
             except Exception as exc:
                 st.error(f"문서 처리 오류: {exc}")
 
     if st.session_state.chunks:
         st.divider()
-        st.caption(f"현재 문서: **{st.session_state.doc_title}** ({len(st.session_state.chunks)}개 구간, 번역 {len([v for v in st.session_state.translations.values() if v.strip()])}개 완료)")
+        done_cnt = len([v for v in st.session_state.translations.values() if str(v).strip()])
+        st.caption(f"현재 문서: **{st.session_state.doc_title}** ({len(st.session_state.chunks)}개 구간, 번역 {done_cnt}개 완료)")
         c1, c2 = st.columns(2)
         with c1:
             if st.button("전체 구간 번역하기", key="tr_all_btn"):
@@ -530,13 +579,13 @@ with tab_upload:
                 total = len(st.session_state.chunks)
                 try:
                     for i, src in enumerate(st.session_state.chunks):
-                        if not st.session_state.translations.get(i, "").strip():
+                        if not str(st.session_state.translations.get(i, "")).strip():
                             translated = translate_en_to_ko(
                                 src, model_name=gemini_model, api_key=api_key
                             )
                             st.session_state.translations[i] = translated
-                            st.session_state[f"ko_edit_{st.session_state.doc_id}_{i}"] = translated
                         progress.progress((i + 1) / total)
+                    st.session_state.editor_rev += 1
                     st.success("전체 구간 번역 완료!")
                 except Exception as exc:
                     st.error(f"번역 중 오류: {exc}")
@@ -588,8 +637,7 @@ with tab_cloud:
                                 st.session_state.translations = trans_loaded
                                 st.session_state.audios = {}
                                 st.session_state.current_idx = 0
-                                for idx_k, txt_v in trans_loaded.items():
-                                    st.session_state[f"ko_edit_{d['doc_id']}_{idx_k}"] = txt_v
+                                st.session_state.editor_rev += 1
                                 st.success(f"**{title}** 불러오기 완료! **▶️ 듣기** 탭으로 이동하세요.")
                             except Exception as exc:
                                 st.error(f"불러오기 실패: {exc}")
