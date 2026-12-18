@@ -499,4 +499,5 @@ with tab_listen:
                     st.session_state.translations[cur] = translated
                     st.session_state.editor_rev += 1
                     st.rerun()
-                except Exception
+                except Exception as exc:
+                    st.error(f"번역 중 오류: {exc}")
