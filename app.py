@@ -279,9 +279,11 @@ def save_doc_to_pinecone(
     docs_payload = []
     for i, src in enumerate(chunks):
         ko_text = (translations.get(i) or "").strip()
+        rec_id = f"{doc_id}__chunk_{i:04d}"
         docs_payload.append(
             {
-                "id": f"{doc_id}__chunk_{i:04d}",
+                "_id": rec_id,
+                "id": rec_id,
                 "chunk_text": src,
                 "title": file_name,
                 "ko_text": ko_text,
@@ -301,7 +303,7 @@ def save_doc_to_pinecone(
             {"documents": batch},
         )
     return len(docs_payload)
-
+    
 
 def _extract_docs_from_response(resp: dict) -> list[dict]:
     if isinstance(resp.get("documents"), list):
