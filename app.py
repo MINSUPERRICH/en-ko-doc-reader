@@ -6,6 +6,7 @@ import json
 import re
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -87,12 +88,17 @@ if not require_password():
 # -------------------------
 # Gemini 유틸
 # -------------------------
+@st.cache_resource(show_spinner=False)
+def get_gemini_client(api_key: str) -> genai.Client:
+    return genai.Client(api_key=api_key)
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_available_models(api_key: str) -> list[str]:
     if not api_key:
         return []
     try:
-        client = genai.Client(api_key=api_key)
+        client = get_gemini_client(api_key)
         names: list[str] = []
         for m in client.models.list():
             raw_name = getattr(m, "name", "") or ""
@@ -123,7 +129,7 @@ def translate_en_to_ko(text: str, model_name: str, api_key: str) -> str:
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY가 Streamlit Secrets에 설정되어 있지 않습니다.")
     clean_model = model_name.removeprefix("models/").strip()
-    client = genai.Client(api_key=api_key)
+    client = get_gemini_client(api_key)
     prompt = (
         "Translate the following English document excerpt into natural, accurate, "
         "and clear Korean suitable for listening via text-to-speech. "
@@ -230,7 +236,6 @@ async def synthesize_ko_mp3(text: str, voice: str = "ko-KR-SunHiNeural", rate: s
 
 # -------------------------
 # Pinecone Documents API 클라이언트
-# (스키마 필드: chunk_text, title + ko_text, doc_id, chunk_index, total_chunks, updated_at)
 # -------------------------
 def _pc_base_url() -> str:
     host = get_secret_str("PINECONE_INDEX_HOST")
@@ -303,27 +308,28 @@ def save_doc_to_pinecone(
             {"documents": batch},
         )
     return len(docs_payload)
-    
+
 
 def _extract_docs_from_response(resp: dict) -> list[dict]:
     if isinstance(resp.get("documents"), list):
-        return resp["documents"]
+        return [d for d in resp["documents"] if isinstance(d, dict)]
     if isinstance(resp.get("matches"), list):
         out = []
         for m in resp["matches"]:
             if isinstance(m, dict):
-                out.append(m.get("document") or m)
+                doc = m.get("document") or m
+                if isinstance(doc, dict):
+                    out.append(doc)
         return out
     return []
 
 
 def list_pinecone_docs() -> list[dict]:
-    # chunk_index == 0 인 문서들을 우선 검색해 목록 구성
     resp = _pc_request(
         "POST",
         f"/namespaces/{PINECONE_NAMESPACE}/documents/search",
         {
-            "query": {"top_k": 100},
+            "top_k": 100,
             "filter": {"chunk_index": {"$eq": 0}},
         },
     )
@@ -332,13 +338,14 @@ def list_pinecone_docs() -> list[dict]:
         resp = _pc_request(
             "POST",
             f"/namespaces/{PINECONE_NAMESPACE}/documents/search",
-            {"query": {"top_k": 100}},
+            {"top_k": 100},
         )
         items = _extract_docs_from_response(resp)
 
     doc_map: dict[str, dict] = {}
     for d in items:
-        doc_id = str(d.get("doc_id") or str(d.get("id", "")).split("__chunk_")[0]).strip()
+        raw_id = str(d.get("_id") or d.get("id") or "")
+        doc_id = str(d.get("doc_id") or raw_id.split("__chunk_")[0]).strip()
         if not doc_id:
             continue
         if doc_id not in doc_map:
@@ -357,7 +364,7 @@ def load_doc_from_pinecone(doc_id: str) -> tuple[str, list[str], dict[int, str]]
         "POST",
         f"/namespaces/{PINECONE_NAMESPACE}/documents/search",
         {
-            "query": {"top_k": 500},
+            "top_k": 500,
             "filter": {"doc_id": {"$eq": doc_id}},
         },
     )
@@ -381,12 +388,12 @@ def delete_doc_from_pinecone(doc_id: str) -> int:
         "POST",
         f"/namespaces/{PINECONE_NAMESPACE}/documents/search",
         {
-            "query": {"top_k": 500},
+            "top_k": 500,
             "filter": {"doc_id": {"$eq": doc_id}},
         },
     )
     rows = _extract_docs_from_response(resp)
-    ids = [str(r.get("id")) for r in rows if r.get("id")]
+    ids = [str(r.get("_id") or r.get("id")) for r in rows if (r.get("_id") or r.get("id"))]
     if ids:
         _pc_request(
             "POST",
@@ -492,163 +499,4 @@ with tab_listen:
                     st.session_state.translations[cur] = translated
                     st.session_state.editor_rev += 1
                     st.rerun()
-                except Exception as exc:
-                    st.error(f"번역 실패: {exc}")
-        with act2:
-            if st.button("🔊 음성(MP3) 생성", type="primary", key=f"tts_cur_{cur}"):
-                try:
-                    current_ko = (st.session_state.translations.get(cur) or "").strip()
-                    if not current_ko:
-                        with st.spinner("번역문이 비어 있어 자동 번역 중..."):
-                            current_ko = translate_en_to_ko(
-                                src_text, model_name=gemini_model, api_key=api_key
-                            )
-                        st.session_state.translations[cur] = current_ko
-                        st.session_state.editor_rev += 1
-
-                    with st.spinner("음성 생성 중..."):
-                        rate_str = f"{rate_pct:+d}%"
-                        st.session_state.audios[cur] = asyncio.run(
-                            synthesize_ko_mp3(current_ko, voice=voice, rate=rate_str)
-                        )
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"번역/음성 생성 실패: {exc}")
-
-        if cur in st.session_state.audios:
-            st.audio(st.session_state.audios[cur], format="audio/mp3")
-            st.download_button(
-                label=f"구간 {cur + 1} MP3 다운로드",
-                data=st.session_state.audios[cur],
-                file_name=f"section_{cur + 1:03d}.mp3",
-                mime="audio/mpeg",
-                key=f"dl_cur_{cur}",
-            )
-
-        st.subheader(f"구간 {cur + 1} 한국어 번역")
-        widget_key = f"ko_area_{st.session_state.doc_id}_{cur}_r{st.session_state.editor_rev}"
-        edited_ko = st.text_area(
-            "한국어 번역문 (수정 가능)",
-            value=ko_text,
-            height=220,
-            key=widget_key,
-            label_visibility="collapsed",
-        )
-        st.session_state.translations[cur] = edited_ko
-
-        if show_english:
-            with st.expander("원문 (English) 보기", expanded=False):
-                st.write(src_text)
-
-# === 탭 2: 문서 올리기 ===
-with tab_upload:
-    st.subheader("새 문서 올리기 (.docx / .pdf)")
-    uploaded_file = st.file_uploader(
-        "파일 선택",
-        type=["docx", "pdf"],
-        label_visibility="collapsed",
-    )
-
-    if uploaded_file is not None:
-        file_bytes = uploaded_file.getvalue()
-        doc_id = make_doc_id(uploaded_file.name, file_bytes)
-        if st.button("문서 불러오기", type="primary", key="load_uploaded_btn"):
-            try:
-                raw_text = extract_text_from_bytes(uploaded_file.name, file_bytes)
-                if not raw_text.strip():
-                    st.warning("추출된 텍스트가 없습니다. 이미지 스캔 PDF인지 확인해 주세요.")
-                else:
-                    new_chunks = split_into_chunks(raw_text, max_chars=int(max_chars))
-                    st.session_state.doc_id = doc_id
-                    st.session_state.doc_title = uploaded_file.name
-                    st.session_state.chunks = new_chunks
-                    st.session_state.translations = {}
-                    st.session_state.audios = {}
-                    st.session_state.current_idx = 0
-                    st.session_state.editor_rev += 1
-                    st.success(f"**{uploaded_file.name}** — 총 {len(new_chunks)}개 구간으로 분리되었습니다. **▶️ 듣기** 탭으로 이동하세요.")
-            except Exception as exc:
-                st.error(f"문서 처리 오류: {exc}")
-
-    if st.session_state.chunks:
-        st.divider()
-        done_cnt = len([v for v in st.session_state.translations.values() if str(v).strip()])
-        st.caption(f"현재 문서: **{st.session_state.doc_title}** ({len(st.session_state.chunks)}개 구간, 번역 {done_cnt}개 완료)")
-        c1, c2 = st.columns(2)
-        with c1:
-            if st.button("전체 구간 번역하기", key="tr_all_btn"):
-                progress = st.progress(0)
-                total = len(st.session_state.chunks)
-                try:
-                    for i, src in enumerate(st.session_state.chunks):
-                        if not str(st.session_state.translations.get(i, "")).strip():
-                            translated = translate_en_to_ko(
-                                src, model_name=gemini_model, api_key=api_key
-                            )
-                            st.session_state.translations[i] = translated
-                        progress.progress((i + 1) / total)
-                    st.session_state.editor_rev += 1
-                    st.success("전체 구간 번역 완료!")
-                except Exception as exc:
-                    st.error(f"번역 중 오류: {exc}")
-        with c2:
-            if st.button("☁️ Pinecone에 저장", disabled=not pinecone_ready, key="save_pc_btn"):
-                try:
-                    with st.spinner("클라우드 보관함에 저장 중..."):
-                        count = save_doc_to_pinecone(
-                            doc_id=st.session_state.doc_id or "doc",
-                            file_name=st.session_state.doc_title or "Untitled",
-                            chunks=st.session_state.chunks,
-                            translations=st.session_state.translations,
-                        )
-                    st.success(f"Pinecone에 {count}개 구간 저장 완료! 핸드폰 **☁️ 보관함** 탭에서 바로 불러올 수 있습니다.")
-                except Exception as exc:
-                    st.error(f"저장 실패: {exc}")
-
-# === 탭 3: Pinecone 클라우드 보관함 (PC ↔ 핸드폰) ===
-with tab_cloud:
-    st.subheader("☁️ Pinecone 보관함 (PC ↔ 핸드폰)")
-    if not pinecone_ready:
-        st.info("Streamlit Secrets에 `PINECONE_API_KEY`와 `PINECONE_INDEX_HOST`를 설정하면 사용할 수 있습니다.")
-    else:
-        if st.button("🔄 목록 새로고침", key="refresh_pc_btn"):
-            st.rerun()
-
-        try:
-            docs = list_pinecone_docs()
-        except Exception as exc:
-            st.error(f"목록 조회 실패: {exc}")
-            docs = []
-
-        if not docs:
-            st.caption("아직 저장된 문서가 없습니다. 노트북에서 문서를 올린 뒤 **☁️ Pinecone에 저장**을 눌러 주세요.")
-        else:
-            for d in docs:
-                with st.container(border=True):
-                    st.markdown(f"**{d['title']}**")
-                    st.caption(f"구간 {d['total_chunks']}개  |  {d.get('updated_at', '')[:19].replace('T', ' ')} UTC")
-                    b1, b2 = st.columns(2)
-                    with b1:
-                        if st.button("불러오기", type="primary", key=f"load_pc_{d['doc_id']}"):
-                            try:
-                                with st.spinner("불러오는 중..."):
-                                    title, chunks_loaded, trans_loaded = load_doc_from_pinecone(d["doc_id"])
-                                st.session_state.doc_id = d["doc_id"]
-                                st.session_state.doc_title = title
-                                st.session_state.chunks = chunks_loaded
-                                st.session_state.translations = trans_loaded
-                                st.session_state.audios = {}
-                                st.session_state.current_idx = 0
-                                st.session_state.editor_rev += 1
-                                st.success(f"**{title}** 불러오기 완료! **▶️ 듣기** 탭으로 이동하세요.")
-                            except Exception as exc:
-                                st.error(f"불러오기 실패: {exc}")
-                    with b2:
-                        if st.button("삭제", key=f"del_pc_{d['doc_id']}"):
-                            try:
-                                with st.spinner("삭제 중..."):
-                                    deleted = delete_doc_from_pinecone(d["doc_id"])
-                                st.success(f"{deleted}개 구간 삭제 완료")
-                                st.rerun()
-                            except Exception as exc:
-                                st.error(f"삭제 실패: {exc}")
+                except Exception
