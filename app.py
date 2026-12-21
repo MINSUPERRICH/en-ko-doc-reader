@@ -325,26 +325,29 @@ def _extract_docs_from_response(resp: dict) -> list[dict]:
 
 
 def _pc_search_docs(filter_expr: dict | None, top_k: int) -> list[dict]:
-    base_body: dict = {"top_k": top_k}
+    base_body: dict = {
+        "top_k": top_k,
+        "include_fields": ["*"],
+    }
     if filter_expr:
         base_body["filter"] = filter_expr
 
+    # Pinecone Documents API의 score_by는 clause 리스트 형태를 사용합니다.
     candidates = [
         {
             **base_body,
-            "score_by": {
-                "field": "chunk_index",
-                "order": "asc",
-            },
+            "score_by": [{"type": "query_string", "query": "*"}],
         },
         {
             **base_body,
-            "score_by": {
-                "type": "BM25",
-                "query": "document",
-            },
+            "score_by": [
+                {
+                    "type": "text",
+                    "fields": ["title", "chunk_text", "ko_text", "doc_id"],
+                    "query": "document",
+                }
+            ],
         },
-        base_body,
     ]
 
     last_err: Exception | None = None
@@ -363,7 +366,7 @@ def _pc_search_docs(filter_expr: dict | None, top_k: int) -> list[dict]:
     if last_err:
         raise last_err
     return []
-
+    
 
 def list_pinecone_docs() -> list[dict]:
     items = _pc_search_docs({"chunk_index": {"$eq": 0}}, top_k=100)
