@@ -324,23 +324,51 @@ def _extract_docs_from_response(resp: dict) -> list[dict]:
     return []
 
 
-def list_pinecone_docs() -> list[dict]:
-    resp = _pc_request(
-        "POST",
-        f"/namespaces/{PINECONE_NAMESPACE}/documents/search",
+def _pc_search_docs(filter_expr: dict | None, top_k: int) -> list[dict]:
+    base_body: dict = {"top_k": top_k}
+    if filter_expr:
+        base_body["filter"] = filter_expr
+
+    candidates = [
         {
-            "top_k": 100,
-            "filter": {"chunk_index": {"$eq": 0}},
+            **base_body,
+            "score_by": {
+                "field": "chunk_index",
+                "order": "asc",
+            },
         },
-    )
-    items = _extract_docs_from_response(resp)
+        {
+            **base_body,
+            "score_by": {
+                "type": "BM25",
+                "query": "document",
+            },
+        },
+        base_body,
+    ]
+
+    last_err: Exception | None = None
+    for body in candidates:
+        try:
+            resp = _pc_request(
+                "POST",
+                f"/namespaces/{PINECONE_NAMESPACE}/documents/search",
+                body,
+            )
+            return _extract_docs_from_response(resp)
+        except RuntimeError as err:
+            last_err = err
+            if "HTTP 400" not in str(err):
+                raise
+    if last_err:
+        raise last_err
+    return []
+
+
+def list_pinecone_docs() -> list[dict]:
+    items = _pc_search_docs({"chunk_index": {"$eq": 0}}, top_k=100)
     if not items:
-        resp = _pc_request(
-            "POST",
-            f"/namespaces/{PINECONE_NAMESPACE}/documents/search",
-            {"top_k": 100},
-        )
-        items = _extract_docs_from_response(resp)
+        items = _pc_search_docs(None, top_k=100)
 
     doc_map: dict[str, dict] = {}
     for d in items:
@@ -360,15 +388,7 @@ def list_pinecone_docs() -> list[dict]:
 
 
 def load_doc_from_pinecone(doc_id: str) -> tuple[str, list[str], dict[int, str]]:
-    resp = _pc_request(
-        "POST",
-        f"/namespaces/{PINECONE_NAMESPACE}/documents/search",
-        {
-            "top_k": 500,
-            "filter": {"doc_id": {"$eq": doc_id}},
-        },
-    )
-    rows = _extract_docs_from_response(resp)
+    rows = _pc_search_docs({"doc_id": {"$eq": doc_id}}, top_k=500)
     if not rows:
         raise RuntimeError("저장된 구간 데이터를 찾지 못했습니다.")
 
@@ -384,15 +404,7 @@ def load_doc_from_pinecone(doc_id: str) -> tuple[str, list[str], dict[int, str]]
 
 
 def delete_doc_from_pinecone(doc_id: str) -> int:
-    resp = _pc_request(
-        "POST",
-        f"/namespaces/{PINECONE_NAMESPACE}/documents/search",
-        {
-            "top_k": 500,
-            "filter": {"doc_id": {"$eq": doc_id}},
-        },
-    )
-    rows = _extract_docs_from_response(resp)
+    rows = _pc_search_docs({"doc_id": {"$eq": doc_id}}, top_k=500)
     ids = [str(r.get("_id") or r.get("id")) for r in rows if (r.get("_id") or r.get("id"))]
     if ids:
         _pc_request(
