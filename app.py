@@ -561,6 +561,73 @@ with tab_listen:
         if show_english:
             with st.expander("원문 (English) 보기", expanded=False):
                 st.write(src_text)
+                
+                st.divider()
+                st.subheader("구간 목록 (바로 재생)")
+
+                f1, f2 = st.columns([2, 1])
+           with f1:
+               only_translated = st.checkbox("번역된 구간만 보기", value=False, key="list_only_tr")
+           with f2:
+               page_size = st.selectbox("표시 수", [15, 30, 50], index=0, key="list_page_size")
+
+              indices = [
+              i for i in range(total)
+              if (not only_translated) or bool(str(st.session_state.translations.get(i, "")).strip())
+              ]
+            total_pages = max(1, (len(indices) + page_size - 1) // page_size)
+            default_page = min(total_pages - 1, cur // page_size)
+              page = st.number_input(
+              "페이지",
+              min_value=1,
+              max_value=total_pages,
+              value=default_page + 1,
+              step=1,
+              key="list_page_num",
+               ) - 1
+
+            start_i = page * page_size
+            page_indices = indices[start_i : start_i + page_size]
+
+            for i in page_indices:
+              preview = " ".join(chunks[i].split())
+            if len(preview) > 95:
+                preview = preview[:95].rstrip() + "…"
+                has_tr = bool(str(st.session_state.translations.get(i, "")).strip())
+                has_audio = i in st.session_state.audios
+
+            with st.container(border=True):
+                row_txt, row_btn = st.columns([4, 1.4])
+                with row_txt:
+                    status = ("✅ 번역" if has_tr else "⬜ 미번역") + (" · 🔊 MP3" if has_audio else "")
+                    marker = "👉 " if i == cur else ""
+                    st.markdown(f"**{marker}구간 {i + 1}**  `{status}`")
+                    st.caption(preview)
+                with row_btn:
+                    btn_label = "▶️ 재생" if has_audio else "🔊 생성"
+                    if st.button(btn_label, key=f"list_play_{i}"):
+                        st.session_state.current_idx = i
+                        if not has_audio:
+                            try:
+                                ko_cur = str(st.session_state.translations.get(i, "")).strip()
+                                if not ko_cur:
+                                    with st.spinner(f"구간 {i + 1} 번역 중..."):
+                                        ko_cur = translate_en_to_ko(
+                                            chunks[i], model_name=gemini_model, api_key=api_key
+                                        )
+                                    st.session_state.translations[i] = ko_cur
+                                    st.session_state.editor_rev += 1
+                                with st.spinner(f"구간 {i + 1} MP3 생성 중..."):
+                                    rate_str = f"{rate_pct:+d}%"
+                                    st.session_state.audios[i] = asyncio.run(
+                                        synthesize_ko_mp3(ko_cur, voice=voice, rate=rate_str)
+                                    )
+                            except Exception as exc:
+                                st.error(f"구간 {i + 1} 생성 실패: {exc}")
+                        st.rerun()
+
+                if has_audio and i == cur:
+                    st.audio(st.session_state.audios[i], format="audio/mp3")
 
 # === 탭 2: 문서 올리기 ===
 with tab_upload:
