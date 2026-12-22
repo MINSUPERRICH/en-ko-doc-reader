@@ -366,7 +366,7 @@ def _pc_search_docs(filter_expr: dict | None, top_k: int) -> list[dict]:
     if last_err:
         raise last_err
     return []
-    
+
 
 def list_pinecone_docs() -> list[dict]:
     items = _pc_search_docs({"chunk_index": {"$eq": 0}}, top_k=100)
@@ -561,7 +561,7 @@ with tab_listen:
         if show_english:
             with st.expander("원문 (English) 보기", expanded=False):
                 st.write(src_text)
-                
+
         st.divider()
         st.subheader("구간 목록 (바로 재생)")
 
@@ -571,10 +571,11 @@ with tab_listen:
         with f2:
             page_size = st.selectbox("표시 수", [15, 30, 50], index=0, key="list_page_size")
 
-            indices = [
-            i for i in range(total)
+        indices = [
+            i
+            for i in range(total)
             if (not only_translated) or bool(str(st.session_state.translations.get(i, "")).strip())
-            ]
+        ]
         total_pages = max(1, (len(indices) + page_size - 1) // page_size)
         default_page = min(total_pages - 1, cur // page_size)
         page = (
@@ -587,7 +588,7 @@ with tab_listen:
                 key="list_page_num",
             )
             - 1
-        )   
+        )
 
         start_i = page * page_size
         page_indices = indices[start_i : start_i + page_size]
@@ -601,13 +602,12 @@ with tab_listen:
 
             with st.container(border=True):
                 row_txt, row_btn = st.columns([4, 1.4])
-              with row_txt:
+                with row_txt:
                     status = ("✅ 번역" if has_tr else "⬜ 미번역") + (" · 🔊 MP3" if has_audio else "")
                     marker = "👉 " if i == cur else ""
                     st.markdown(f"**{marker}구간 {i + 1}**  `{status}`")
-                    st.caption(preview)  
-       
-        with row_btn:
+                    st.caption(preview)
+                with row_btn:
                     btn_label = "▶️ 재생" if has_audio else "🔊 생성"
                     if st.button(btn_label, key=f"list_play_{i}"):
                         st.session_state.current_idx = i
