@@ -601,12 +601,12 @@ with tab_listen:
 
             with st.container(border=True):
                 row_txt, row_btn = st.columns([4, 1.4])
-                
-        with row_txt:
-              status = ("✅ 번역" if has_tr else "⬜ 미번역") + (" · 🔊 MP3" if has_audio else "")
-              marker = "👉 " if i == cur else ""
+              with row_txt:
+                    status = ("✅ 번역" if has_tr else "⬜ 미번역") + (" · 🔊 MP3" if has_audio else "")
+                    marker = "👉 " if i == cur else ""
                     st.markdown(f"**{marker}구간 {i + 1}**  `{status}`")
-                    st.caption(preview)
+                    st.caption(preview)  
+       
         with row_btn:
                     btn_label = "▶️ 재생" if has_audio else "🔊 생성"
                     if st.button(btn_label, key=f"list_play_{i}"):
