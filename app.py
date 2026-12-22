@@ -589,18 +589,19 @@ with tab_listen:
             - 1
         )   
 
-            start_i = page * page_size
-            page_indices = indices[start_i : start_i + page_size]
+        start_i = page * page_size
+        page_indices = indices[start_i : start_i + page_size]
 
-            for i in page_indices:
-              preview = " ".join(chunks[i].split())
+        for i in page_indices:
+            preview = " ".join(chunks[i].split())
             if len(preview) > 95:
                 preview = preview[:95].rstrip() + "…"
-                has_tr = bool(str(st.session_state.translations.get(i, "")).strip())
-                has_audio = i in st.session_state.audios
+            has_tr = bool(str(st.session_state.translations.get(i, "")).strip())
+            has_audio = i in st.session_state.audios
 
-        with st.container(border=True):
-              row_txt, row_btn = st.columns([4, 1.4])
+            with st.container(border=True):
+                row_txt, row_btn = st.columns([4, 1.4])
+                
         with row_txt:
               status = ("✅ 번역" if has_tr else "⬜ 미번역") + (" · 🔊 MP3" if has_audio else "")
               marker = "👉 " if i == cur else ""
