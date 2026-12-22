@@ -562,19 +562,19 @@ with tab_listen:
             with st.expander("원문 (English) 보기", expanded=False):
                 st.write(src_text)
                 
-                st.divider()
-                st.subheader("구간 목록 (바로 재생)")
+        st.divider()
+        st.subheader("구간 목록 (바로 재생)")
 
-                f1, f2 = st.columns([2, 1])
-           with f1:
-               only_translated = st.checkbox("번역된 구간만 보기", value=False, key="list_only_tr")
-           with f2:
-               page_size = st.selectbox("표시 수", [15, 30, 50], index=0, key="list_page_size")
+        f1, f2 = st.columns([2, 1])
+        with f1:
+            only_translated = st.checkbox("번역된 구간만 보기", value=False, key="list_only_tr")
+        with f2:
+            page_size = st.selectbox("표시 수", [15, 30, 50], index=0, key="list_page_size")
 
-              indices = [
-              i for i in range(total)
-              if (not only_translated) or bool(str(st.session_state.translations.get(i, "")).strip())
-              ]
+            indices = [
+            i for i in range(total)
+            if (not only_translated) or bool(str(st.session_state.translations.get(i, "")).strip())
+            ]
             total_pages = max(1, (len(indices) + page_size - 1) // page_size)
             default_page = min(total_pages - 1, cur // page_size)
               page = st.number_input(
@@ -596,14 +596,14 @@ with tab_listen:
                 has_tr = bool(str(st.session_state.translations.get(i, "")).strip())
                 has_audio = i in st.session_state.audios
 
-            with st.container(border=True):
-                row_txt, row_btn = st.columns([4, 1.4])
-                with row_txt:
-                    status = ("✅ 번역" if has_tr else "⬜ 미번역") + (" · 🔊 MP3" if has_audio else "")
-                    marker = "👉 " if i == cur else ""
+        with st.container(border=True):
+              row_txt, row_btn = st.columns([4, 1.4])
+        with row_txt:
+              status = ("✅ 번역" if has_tr else "⬜ 미번역") + (" · 🔊 MP3" if has_audio else "")
+              marker = "👉 " if i == cur else ""
                     st.markdown(f"**{marker}구간 {i + 1}**  `{status}`")
                     st.caption(preview)
-                with row_btn:
+        with row_btn:
                     btn_label = "▶️ 재생" if has_audio else "🔊 생성"
                     if st.button(btn_label, key=f"list_play_{i}"):
                         st.session_state.current_idx = i
