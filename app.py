@@ -575,16 +575,19 @@ with tab_listen:
             i for i in range(total)
             if (not only_translated) or bool(str(st.session_state.translations.get(i, "")).strip())
             ]
-            total_pages = max(1, (len(indices) + page_size - 1) // page_size)
-            default_page = min(total_pages - 1, cur // page_size)
-              page = st.number_input(
-              "페이지",
-              min_value=1,
-              max_value=total_pages,
-              value=default_page + 1,
-              step=1,
-              key="list_page_num",
-               ) - 1
+        total_pages = max(1, (len(indices) + page_size - 1) // page_size)
+        default_page = min(total_pages - 1, cur // page_size)
+        page = (
+            st.number_input(
+                "페이지",
+                min_value=1,
+                max_value=total_pages,
+                value=default_page + 1,
+                step=1,
+                key="list_page_num",
+            )
+            - 1
+        )   
 
             start_i = page * page_size
             page_indices = indices[start_i : start_i + page_size]
